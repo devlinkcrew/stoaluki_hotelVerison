@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #171717;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0a0a0a;
+    --foreground: #ededed;
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+/* フォーム要素のテキストを常に濃い色に（ダークモードOSでも白背景で読みやすく） */
+input,
+textarea,
+select {
+  color: #171717;
+}
+
+/* Google Maps InfoWindow - 深緑・抹茶モダン背景カスタマイズ */
+.gm-style-iw {
+  background: linear-gradient(to bottom right, #2d5a4c, #1f4237) !important;
+  border-radius: 12px !important;
+  padding: 0 !important;
+  box-shadow: 0 10px 25px -5px rgba(45, 90, 76, 0.4) !important;
+}
+
+.gm-style-iw-d {
+  overflow: visible !important;
+  padding: 0 !important;
+}
+
+.gm-style-iw-c {
+  background: transparent !important;
+  padding: 0 !important;
+  border-radius: 12px !important;
+}
+
+/* InfoWindowの閉じるボタンを非表示（カスタムボタンを使用） */
+.gm-style-iw button.gm-ui-hover-effect {
+  display: none !important;
+}
+
+/* InfoWindowの矢印（吹き出しの尖った部分）を深緑に */
+.gm-style-iw-tc::after {
+  background: linear-gradient(to bottom right, #2d5a4c, #1f4237) !important;
+}
+
+.gm-style-iw-t::after {
+  background: #2d5a4c !important;
+  box-shadow: none !important;
+}

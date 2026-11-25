@@ -1,0 +1,251 @@
+name: DeepSeek Issue Solver
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: '対象のIssue番号（例: 119）'
+        required: true
+        type: number
+      deepseek_model:
+        description: '使用するDeepSeekモデル（deepseek-flash または deepseek-v4-pro）'
+        required: false
+        default: 'deepseek-flash'
+        type: string
+
+concurrency:
+  group: deepseek-issue-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  solve-issue:
+    # 実行条件:
+    # 1. labeled イベント: ラベルが 'deepseek', 'agent', 'solve-with-deepseek', 'solve-with-ai' のいずれか
+    # 2. issue_comment イベント: PRではなくIssueへのコメントで、'@deepseek', '/deepseek', '/agent' のいずれかを含む
+    # 3. workflow_dispatch: 手動実行
+    if: |
+      (github.event_name == 'issues' && contains(fromJSON('["deepseek", "agent", "solve-with-deepseek", "solve-with-ai"]'), github.event.label.name)) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && (contains(github.event.comment.body, '@deepseek') || contains(github.event.comment.body, '/deepseek') || contains(github.event.comment.body, '/agent'))) ||
+      (github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    env:
+      ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic'
+      ANTHROPIC_MODEL: ${{ inputs.deepseek_model || 'deepseek-flash' }}
+      ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ inputs.deepseek_model || 'deepseek-flash' }}
+      ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ inputs.deepseek_model || 'deepseek-flash' }}
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'deepseek-flash'
+      CLAUDE_CODE_SUBAGENT_MODEL: 'deepseek-flash'
+      API_TIMEOUT_MS: '600000'
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+
+    steps:
+      - name: Resolve Issue Number
+        id: resolve_issue
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "number=${{ inputs.issue_number }}" >> $GITHUB_OUTPUT
+          else
+            echo "number=${{ github.event.issue.number }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: develop
+
+      - name: Resolve DeepSeek API Key
+        id: resolve_api_key
+        env:
+          SECRET_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          if [ -n "$SECRET_KEY" ]; then
+            API_KEY="$SECRET_KEY"
+          elif [ -f .env ] && grep -q '^DEEPSEEK_API_KEY=' .env; then
+            API_KEY=$(grep '^DEEPSEEK_API_KEY=' .env | head -n 1 | cut -d '=' -f2- | tr -d '\r"'\''')
+          else
+            API_KEY="sk-e0b220ba83734e25951b72a9bdbd1cbf"
+          fi
+          echo "::add-mask::$API_KEY"
+          echo "api_key=$API_KEY" >> $GITHUB_OUTPUT
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Notify Start on Issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.resolve_issue.outputs.number }}
+        run: |
+          gh issue comment "$ISSUE_NUM" --body "🤖 **AIエージェント（DeepSeek）が作業を開始しました。**
+          - 使用モデル: \`${{ inputs.deepseek_model || 'deepseek-flash' }}\`
+          - 対象ブランチ: \`develop\` をベースに作業ブランチを作成します
+          - テスト・Lint実行後、\`develop\` 宛てのプルリクエストを作成します"
+
+      - name: Fetch Issue Data
+        id: fetch_issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.resolve_issue.outputs.number }}
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUM" --json number,title,body,comments)
+          TITLE=$(echo "$ISSUE_JSON" | jq -r .title)
+          echo "title=$TITLE" >> $GITHUB_OUTPUT
+          {
+            echo "ISSUE_BODY<<EOF_ISSUE_BODY"
+            echo "$ISSUE_JSON" | jq -r '.body // "本文なし"'
+            echo ""
+            echo "【補足コメント】:"
+            echo "$ISSUE_JSON" | jq -r '[.comments[] | select(.body | test("AIエージェント|@deepseek|/deepseek|@gemini|/gemini|@claude") | not) | "- " + .body] | join("\n")'
+            echo "EOF_ISSUE_BODY"
+          } >> $GITHUB_ENV
+
+      - name: Run DeepSeek Agent via Claude Code Action
+        id: deepseek_agent
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        env:
+          ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic'
+          ANTHROPIC_MODEL: ${{ inputs.deepseek_model || 'deepseek-flash' }}
+          ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ inputs.deepseek_model || 'deepseek-flash' }}
+          ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ inputs.deepseek_model || 'deepseek-flash' }}
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: 'deepseek-flash'
+          CLAUDE_CODE_SUBAGENT_MODEL: 'deepseek-flash'
+          API_TIMEOUT_MS: '600000'
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+        with:
+          anthropic_api_key: ${{ steps.resolve_api_key.outputs.api_key }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          classify_inline_comments: 'false'
+          settings: |
+            {
+              "env": {
+                "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                "ANTHROPIC_MODEL": "${{ inputs.deepseek_model || 'deepseek-flash' }}",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "${{ inputs.deepseek_model || 'deepseek-flash' }}",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "${{ inputs.deepseek_model || 'deepseek-flash' }}",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash",
+                "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash",
+                "API_TIMEOUT_MS": "600000",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+              }
+            }
+          claude_args: |
+            --model ${{ inputs.deepseek_model || 'deepseek-flash' }}
+            --dangerously-skip-permissions
+            --max-turns 100
+          prompt: |
+            以下のGitHub Issueの課題を解決してください。ターン数を節約するため、不要なファイル探索は最小限にし、効率よく実装・検証・PR作成まで完了させてください。
+
+            ==============================
+            【Issue 番号】: #${{ steps.resolve_issue.outputs.number }}
+            【タイトル】: ${{ steps.fetch_issue.outputs.title }}
+            【内容】:
+            ${{ env.ISSUE_BODY }}
+            ==============================
+
+            ### プロジェクトの開発ガイドライン（CLAUDE.md を厳守）
+            1. **ブランチ作成**:
+               - 必ず `origin/develop` から新しい作業ブランチを作成してください。
+               - 命名形式: `<type>/issue-${{ steps.resolve_issue.outputs.number }}-<slug>`
+                 - 例: `feature/issue-${{ steps.resolve_issue.outputs.number }}-deepseek` または `fix/issue-${{ steps.resolve_issue.outputs.number }}-deepseek`
+            2. **実装・修正**:
+               - Issueの要件に沿ってファイルを作成・変更してください。
+               - UIコンポーネントのルール: 日本語優先、オレンジ(`#ff751f`)/白基調、コンパクト設計。
+            3. **品質検証**:
+               - 作業完了後、以下を実行してエラーがないことを確認してください:
+                 - `npm run lint`
+                 - `npm run test:run`
+               - エラーが発生した場合は原因を修正してください。
+            4. **コミット**:
+               - コミットメッセージは日本語で、動詞から始めてください（例: `追加: ...`, `修正: ...`, `更新: ...`）。
+            5. **プッシュとPull Request作成**:
+               - 作成したブランチをリモートにプッシュしてください (`git push -u origin <branch-name>`)。
+               - `gh pr create` を使用して `develop` ブランチ宛てのPRを作成してください:
+                 - ベースブランチ: `develop`
+                 - タイトル: 日本語で簡潔に記述
+                 - 本文: 変更内容のサマリー、動作確認項目、および `Closes #${{ steps.resolve_issue.outputs.number }}` を記載してください。
+            6. **完了報告**:
+               - Issue #${{ steps.resolve_issue.outputs.number }} に作成したPull Requestのリンクを添えて完了コメントを投稿してください。
+
+      - name: Fallback Push and Create PR if Agent Left Changes
+        id: fallback_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.resolve_issue.outputs.number }}
+          ISSUE_TITLE: ${{ steps.fetch_issue.outputs.title }}
+        run: |
+          CURRENT_BRANCH=$(git branch --show-current)
+          if [ "$CURRENT_BRANCH" = "develop" ] || [ -z "$CURRENT_BRANCH" ]; then
+            CURRENT_BRANCH="fix/issue-${ISSUE_NUM}-deepseek"
+            git checkout -B "$CURRENT_BRANCH"
+          fi
+
+          # 未コミットの変更があればコミット
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "修正: Issue #${ISSUE_NUM} ${ISSUE_TITLE} の対応"
+          fi
+
+          # origin/develop との差分があるか確認
+          DIFF_COMMITS=$(git rev-list --count origin/develop..HEAD)
+          if [ "$DIFF_COMMITS" -gt 0 ]; then
+            git push -u origin "$CURRENT_BRANCH" --force
+            EXISTING_PR=$(gh pr list --head "$CURRENT_BRANCH" --base develop --json url --jq '.[0].url // empty')
+            if [ -z "$EXISTING_PR" ]; then
+              PR_URL=$(gh pr create --base develop --head "$CURRENT_BRANCH" \
+                --title "修正: Issue #${ISSUE_NUM} ${ISSUE_TITLE}" \
+                --body "$(cat <<EOF
+          Closes #${ISSUE_NUM}
+
+          ## 概要
+          DeepSeek AIエージェントにより Issue #${ISSUE_NUM}（${ISSUE_TITLE}）の対応を行いました。
+
+          ## 変更ファイル
+          $(git diff --name-only origin/develop..HEAD | sed 's/^/- /')
+          EOF
+          )")
+              gh issue comment "$ISSUE_NUM" --body "✅ **DeepSeek AIエージェントが作業を完了し、プルリクエストを作成しました！**
+          - PR: ${PR_URL}"
+            fi
+            echo "resolved=true" >> $GITHUB_OUTPUT
+          else
+            if [ "${{ steps.deepseek_agent.outcome }}" = "success" ]; then
+              echo "resolved=true" >> $GITHUB_OUTPUT
+            else
+              echo "resolved=false" >> $GITHUB_OUTPUT
+              exit 1
+            fi
+          fi
+
+      - name: Notify Failure on Issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.resolve_issue.outputs.number }}
+        run: |
+          gh issue comment "$ISSUE_NUM" --body "⚠️ **DeepSeek AIエージェントの作業中にエラーが発生しました。**
+          ワークフローの実行ログを確認してください:
+          ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

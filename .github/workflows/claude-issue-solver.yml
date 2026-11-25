@@ -1,0 +1,140 @@
+name: Claude Issue Solver
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: '対象のIssue番号（例: 119）'
+        required: true
+        type: number
+
+concurrency:
+  group: claude-issue-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  solve-issue:
+    # 実行条件:
+    # 1. labeled イベント: ラベルが 'claude'
+    # 2. issue_comment イベント: PRではなくIssueへのコメントで、'@claude' を含む
+    # 3. workflow_dispatch: 手動実行
+    if: |
+      (github.event_name == 'issues' && contains(fromJSON('["claude"]'), github.event.label.name)) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+
+    steps:
+      - name: Resolve Issue Number
+        id: resolve_issue
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "number=${{ inputs.issue_number }}" >> $GITHUB_OUTPUT
+          else
+            echo "number=${{ github.event.issue.number }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: develop
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Notify Start on Issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.resolve_issue.outputs.number }}
+        run: |
+          gh issue comment "$ISSUE_NUM" --body "🤖 **AIエージェント（Claude Code）が作業を開始しました。**
+          - 対象ブランチ: \`develop\` をベースに作業ブランチを作成します
+          - テスト・Lint実行後、\`develop\` 宛てのプルリクエストを作成します"
+
+      - name: Fetch Issue Data
+        id: fetch_issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.resolve_issue.outputs.number }}
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUM" --json number,title,body)
+          TITLE=$(echo "$ISSUE_JSON" | jq -r .title)
+          echo "title=$TITLE" >> $GITHUB_OUTPUT
+          echo "ISSUE_BODY<<EOF" >> $GITHUB_ENV
+          echo "$ISSUE_JSON" | jq -r '.body // "本文なし"' >> $GITHUB_ENV
+          echo "EOF" >> $GITHUB_ENV
+
+      - name: Run Claude Code Agent
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          claude_args: |
+            --dangerously-skip-permissions
+            --max-turns 25
+          prompt: |
+            以下のGitHub Issueの課題を解決してください。
+
+            ==============================
+            【Issue 番号】: #${{ steps.resolve_issue.outputs.number }}
+            【タイトル】: ${{ steps.fetch_issue.outputs.title }}
+            【内容】:
+            ${{ env.ISSUE_BODY }}
+            ==============================
+
+            ### プロジェクトの開発ガイドライン（CLAUDE.md を厳守）
+            1. **ブランチ作成**:
+               - 必ず `origin/develop` から新しい作業ブランチを作成してください。
+               - 命名形式: `<type>/issue-${{ steps.resolve_issue.outputs.number }}-<slug>`
+                 - 例: `feature/issue-${{ steps.resolve_issue.outputs.number }}-description` または `fix/issue-${{ steps.resolve_issue.outputs.number }}-description`
+            2. **実装・修正**:
+               - Issueの要件に沿ってファイルを作成・変更してください。
+               - UIコンポーネントのルール: 日本語優先、オレンジ(`#ff751f`)/白基調、コンパクト設計。
+            3. **品質検証**:
+               - 作業完了後、必ず以下を実行してエラーがないことを確認してください:
+                 - `npm run lint`
+                 - `npm run test:run`
+               - エラーが発生した場合は原因を修正してください。
+            4. **コミット**:
+               - コミットメッセージは日本語で、動詞から始めてください（例: `追加: ...`, `修正: ...`, `更新: ...`）。
+            5. **プッシュとPull Request作成**:
+               - 作成したブランチをリモートにプッシュしてください (`git push -u origin <branch-name>`)。
+               - `gh pr create` を使用して `develop` ブランチ宛てのPRを作成してください:
+                 - ベースブランチ: `develop`
+                 - タイトル: 日本語で簡潔に記述
+                 - 本文: 変更内容のサマリー、動作確認項目、および `Closes #${{ steps.resolve_issue.outputs.number }}` を記載してください。
+            6. **完了報告**:
+               - Issue #${{ steps.resolve_issue.outputs.number }} に作成したPull Requestのリンクを添えて完了コメントを投稿してください。
+
+      - name: Notify Failure on Issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.resolve_issue.outputs.number }}
+        run: |
+          gh issue comment "$ISSUE_NUM" --body "⚠️ **AIエージェントの作業中にエラーが発生しました。**
+          ワークフローの実行ログを確認してください:
+          ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
